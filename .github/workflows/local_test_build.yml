@@ -1,0 +1,35 @@
+name: Local test build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - agent/local-test-build
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Select Xcode 26
+        run: sudo xcode-select -s /Applications/Xcode_26.0.1.app/Contents/Developer
+      - name: Build patched app
+        run: |
+          xcodebuild \
+            -project alt-tab-macos.xcodeproj \
+            -scheme Debug \
+            -configuration Debug \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+      - name: Package app
+        run: ditto -c -k --sequesterRsrc --keepParent DerivedData/Build/Products/Debug/AltTab.app AltTab-patched.zip
+      - uses: actions/upload-artifact@v6
+        with:
+          name: AltTab-patched
+          path: AltTab-patched.zip
+          retention-days: 1
