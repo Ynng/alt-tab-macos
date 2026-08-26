@@ -40,6 +40,7 @@ fileprivate func emergencyExit(_ logs: Any?...) {
 
 func makeSureAllCapturesAreFinished() {
     App.isTerminating = true
+    WindowCaptureRequestCoordinator.shared.cancelPending()
     let timeout = 5.0
     let startTime = DispatchTime.now()
     var elapsedTime = 0.0

@@ -2,10 +2,24 @@
 
 ## Summary
 
-One-shot window screenshots for thumbnails and Preview. macOS 26+ captures through ScreenCaptureKit
-(`WindowCaptureScreenshots`); older versions capture through the private `CGSHWCaptureWindowList`
-(`WindowCaptureScreenshotsPrivateApi`), because SCK is unreliable there (macOS 14 crashes inside Apple's
-code, macOS 15 leaks).
+One-shot window screenshots for thumbnails and Preview. macOS 26+ initially captures through
+ScreenCaptureKit (`WindowCaptureScreenshots`). Older systems, and systems where a ScreenCaptureKit
+request times out, use the existing `CGSHWCaptureWindowList` backend instead. Both backends provide
+thumbnail images and full-resolution selected-window previews.
+
+## Admission and fallback
+
+- At most two ScreenCaptureKit screenshot requests may be outstanding. A slot remains occupied until
+  Apple's asynchronous completion handler arrives.
+- Requests are deduplicated per window and resolution. Selected Preview frames outrank visible
+  thumbnails, which outrank background work.
+- A request that fails to complete within 2.5 seconds permanently disables ScreenCaptureKit for that
+  process, saves the SkyLight backend preference, and reroutes outstanding work to serial private capture.
+- Closing the switcher or terminating the application drops queued requests before they reach macOS.
+- With background capture disabled, focus changes do not initiate screenshots and a switcher activation
+  captures only its visible viewport.
+- If Screen Recording permission is already granted, permission detection uses the non-recording
+  preflight API and never starts a ScreenCaptureKit session.
 
 ## SCK API selection (macOS 26+)
 
@@ -22,9 +36,8 @@ Two public one-shot APIs exist, each broken differently:
     of large windows (relevant to Preview; at thumbnail sizes it is slightly *faster* than
     `captureSampleBuffer`).
 
-Routing: `captureScreenshot` for every window, except fullscreen windows and, when any shortcut's
-effective settings enable preview-selected-window, all windows (full-resolution path) — those use
-`captureSampleBuffer`.
+Routing: `captureScreenshot` for every non-fullscreen window, including full-resolution Preview frames;
+fullscreen windows use `captureSampleBuffer`.
 
 ## Edge cases
 
@@ -32,9 +45,8 @@ effective settings enable preview-selected-window, all windows (full-resolution 
   a window mid-transition can be routed to `captureScreenshot` and fail with -3811. Deliberately no
   fallback/retry: the thumbnail keeps its previous contents and the next refresh re-routes. A fallback
   would silently reintroduce stream churn and hide new failure modes.
-- **Preview is burst-wide, not per-window**: background captures aren't tied to a shortcut, so if any
-  shortcut slot enables preview, every capture in the burst is full-resolution and uses
-  `captureSampleBuffer` (`Preferences.anyShortcutUsesPreview`).
+- **Preview remains session-scoped**: only the selected window and its cycling neighbors receive
+  full-resolution captures. Private-backend thumbnails are downscaled before being retained.
 - **Privacy attribution cost is API-independent**: both APIs flip replayd's screen-capture attribution
   (~4 `updateScreenCaptureDidStart` events per capture) and cost systemstatusd the same CPU (measured
   within 2%). Switching APIs fixes the WindowServer leak, not the per-capture attribution overhead.

@@ -36,7 +36,59 @@ final class SchedulingPolicyTests: XCTestCase {
         XCTAssertEqual(ThrottleDecision.decide(lastFireNs: 0, nowNs: 30, delayNs: 200, tailScheduled: true), .coalesce)
     }
 
-    // MARK: - B. RetryPolicy
+    // MARK: - B. ScreenshotCaptureSchedulingPolicy
+
+    func testScreenshotSlotsRemainOccupiedUntilCallbacksFinish() {
+        var policy = ScreenshotCaptureSchedulingPolicy<String>(maximumInFlight: 2)
+        XCTAssertEqual(policy.enqueue("first", priority: 0), ["first"])
+        XCTAssertEqual(policy.enqueue("second", priority: 0), ["second"])
+        XCTAssertEqual(policy.enqueue("third", priority: 0), [])
+        XCTAssertEqual(policy.inFlight, ["first", "second"])
+        XCTAssertEqual(policy.finish("first"), ["third"])
+        XCTAssertEqual(policy.inFlight, ["second", "third"])
+    }
+
+    func testScreenshotQueuePrioritizesSelectedAndVisibleWindows() {
+        var policy = ScreenshotCaptureSchedulingPolicy<String>(maximumInFlight: 1)
+        XCTAssertEqual(policy.enqueue("active", priority: 0), ["active"])
+        XCTAssertEqual(policy.enqueue("background", priority: 0), [])
+        XCTAssertEqual(policy.enqueue("viewport", priority: 1), [])
+        XCTAssertEqual(policy.enqueue("selected", priority: 2), [])
+        XCTAssertEqual(policy.finish("active"), ["selected"])
+        XCTAssertEqual(policy.finish("selected"), ["viewport"])
+        XCTAssertEqual(policy.finish("viewport"), ["background"])
+    }
+
+    func testScreenshotQueueCoalescesDuplicateWindows() {
+        var policy = ScreenshotCaptureSchedulingPolicy<String>(maximumInFlight: 1)
+        XCTAssertEqual(policy.enqueue("active", priority: 0), ["active"])
+        XCTAssertEqual(policy.enqueue("active", priority: 2), [])
+        XCTAssertEqual(policy.enqueue("queued", priority: 0), [])
+        XCTAssertEqual(policy.enqueue("queued", priority: 2), [])
+        XCTAssertEqual(policy.pending.count, 1)
+        XCTAssertEqual(policy.pending.first?.priority, 2)
+        XCTAssertEqual(policy.finish("active"), ["queued"])
+    }
+
+    func testScreenshotTimeoutBlocksFurtherPublicApiRequests() {
+        var policy = ScreenshotCaptureSchedulingPolicy<String>(maximumInFlight: 1)
+        XCTAssertEqual(policy.enqueue("stalled", priority: 0), ["stalled"])
+        XCTAssertEqual(policy.enqueue("pending", priority: 0), [])
+        XCTAssertEqual(policy.block(), ["pending"])
+        XCTAssertTrue(policy.isBlocked)
+        XCTAssertEqual(policy.enqueue("later", priority: 2), [])
+        XCTAssertEqual(policy.finish("stalled"), [])
+    }
+
+    func testClosingSwitcherCancelsQueuedScreenshots() {
+        var policy = ScreenshotCaptureSchedulingPolicy<String>(maximumInFlight: 1)
+        XCTAssertEqual(policy.enqueue("active", priority: 0), ["active"])
+        XCTAssertEqual(policy.enqueue("queued", priority: 0), [])
+        XCTAssertEqual(policy.cancelPending(), ["queued"])
+        XCTAssertEqual(policy.finish("active"), [])
+    }
+
+    // MARK: - C. RetryPolicy
 
     func testRetryBackoffSequence() {
         XCTAssertEqual(RetryPolicy.backoffDelayNs(retryCount: 0), 200_000_000)
@@ -61,7 +113,7 @@ final class SchedulingPolicyTests: XCTestCase {
         XCTAssertFalse(RetryPolicy.shouldGiveUp(elapsedSinceStartNs: 59_999_999_999))
     }
 
-    // MARK: - C. InactiveTabScanPolicy
+    // MARK: - D. InactiveTabScanPolicy
 
     /// The bug, as a rule: an attempt that adopted NOTHING must be retryable. The situation used to be recorded
     /// before the scan ran and then refused forever, so one fruitless attempt (the app's AX tree not ready yet

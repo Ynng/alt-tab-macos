@@ -23,16 +23,12 @@ enum WindowThumbnails {
     /// ≤1 background capture of a given focused window per 800ms.
     static let focusedCaptureThrottler = ThrottlerWithKey(delayInMs: 800)
 
-    /// Capture the just-focused window's thumbnail in the BACKGROUND (switcher closed). When that window later
-    /// backgrounds as a new tab takes over, its tile is kept visible (`windowsHeldVisibleForTab`) but a
-    /// backgrounded window can't be screenshotted — and with the switcher closed it may never have been
-    /// captured — so without this it renders as the app icon through the ~640ms new-tab discovery gap. Grabbing
-    /// its thumbnail while it's still frontmost lets that tile show a real screenshot instead. No-op while the
-    /// switcher is open (the normal refresh captures then); throttled per wid; obeys the screenshot guards below.
+    /// Focus-prefetching is optional background recording and must honor the user's recording preference.
     static func captureFocusedInBackground(_ window: Window) {
-        guard !SwitcherSession.isActive, let wid = window.cgWindowId, wid != CGWindowID(bitPattern: -1) else { return }
+        guard Preferences.captureWindowsInBackground, !SwitcherSession.isActive,
+              let wid = window.cgWindowId, wid != CGWindowID(bitPattern: -1) else { return }
         focusedCaptureThrottler.throttleOrProceed(key: "\(wid)") {
-            refreshAsync([window], .refreshUiAfterExternalEvent, force: true)
+            refreshAsync([window], .refreshUiAfterExternalEvent)
         }
     }
 
@@ -84,9 +80,6 @@ enum WindowThumbnails {
         DispatchQueue.main.asyncAfter(deadline: .now() + restoreAnimationDuration) { [weak window] in
             restoringWids.remove(wid)
             guard let window else { return }
-            // no `force`: this capture obeys the same conditions as the ones it replaces, so with the
-            // switcher closed and background captures off it is simply dropped — the next show captures
-            // every window anyway
             refreshAsync([window], .refreshUiAfterExternalEvent)
         }
     }
@@ -138,8 +131,6 @@ enum WindowThumbnails {
             return true
         }
         partialFrameRetries[wid] = retries + 1
-        // no `force`: this re-capture obeys the same conditions the original one did, so a switcher that
-        // closed in the meantime (with background captures off) simply drops it
         DispatchQueue.main.asyncAfter(deadline: .now() + partialFrameRetryDelay) { [weak window] in
             guard let window else { return }
             refreshAsync([window], .refreshUiAfterExternalEvent)
@@ -151,13 +142,12 @@ enum WindowThumbnails {
     /// macOS 26+): full-resolution frames for the Preview panel are fetched separately and just-in-time
     /// by `fetchPreviewFrames` into the session's capped cache, so idle RAM stays small and a show
     /// doesn't burst N full-res captures at the system capture path (#5861).
-    static func refreshAsync(_ windows: [Window], _ source: RefreshCausedBy, windowRemoved: Bool = false, prioritizedIds: Set<CGWindowID>? = nil, force: Bool = false) {
+    static func refreshAsync(_ windows: [Window], _ source: RefreshCausedBy, windowRemoved: Bool = false,
+                             prioritizedIds: Set<CGWindowID>? = nil) {
         guard (!windows.isEmpty || windowRemoved) && ScreenRecordingPermission.status == .granted
                && !ScreenLockEvents.isScreenLocked
                && Preferences.anyShortcutShowsWindowCaptures
-               // `force` = a targeted background capture of the frontmost window (captureFocusedInBackground),
-               // which must run even when the switcher is closed and background capture is off.
-               && (Preferences.captureWindowsInBackground || SwitcherSession.isActive || force) else { return }
+               && (Preferences.captureWindowsInBackground || SwitcherSession.isActive) else { return }
         var eligibleWindows = [Window]()
         for window in windows {
             if !window.isWindowlessApp, let cgWindowId = window.cgWindowId, cgWindowId != CGWindowID(bitPattern: -1),
@@ -167,12 +157,14 @@ enum WindowThumbnails {
                 eligibleWindows.append(window)
             }
         }
+        if !Preferences.captureWindowsInBackground, let prioritizedIds, !prioritizedIds.isEmpty {
+            eligibleWindows.removeAll { window in
+                guard let wid = window.cgWindowId else { return true }
+                return !prioritizedIds.contains(wid)
+            }
+        }
         guard (!eligibleWindows.isEmpty || windowRemoved) else { return }
-        // ScreenCaptureKit's capture path is unreliable before macOS 26: macOS 14 crashes inside Apple's own
-        // teardown (-[SCStreamManager serverDidDisconnect], a top crash in 11.3.0) and macOS 15 hits the bugs
-        // in #5190 (https://github.com/lwouis/alt-tab-macos/issues/5190). Apple rewrote ScreenCaptureKit's
-        // internals for macOS 26, so we only use it there; everything older captures via CGSHWCaptureWindowList.
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), !WindowCaptureBackend.usesPrivateApi {
             WindowCaptureScreenshots.oneTimeScreenshots(eligibleWindows, source, prioritizedIds: prioritizedIds)
         } else {
             WindowCaptureScreenshotsPrivateApi.oneTimeScreenshots(eligibleWindows, source, prioritizedIds: prioritizedIds)
@@ -192,7 +184,13 @@ enum WindowThumbnails {
         guard !missingIds.isEmpty else { return }
         let windowsToFetch = Windows.list.filter { $0.cgWindowId.map { missingIds.contains($0) } ?? false }
         let selectedId = Windows.selectedWindow()?.cgWindowId
-        WindowCaptureScreenshots.oneTimeScreenshots(windowsToFetch, .refreshOnlyThumbnailsAfterShowUi,
-            prioritizedIds: selectedId.map { [$0] } ?? [], fullRes: true)
+        let prioritizedIds: Set<CGWindowID> = selectedId.map { [$0] } ?? []
+        if WindowCaptureBackend.usesPrivateApi {
+            WindowCaptureScreenshotsPrivateApi.oneTimeScreenshots(windowsToFetch, .refreshOnlyThumbnailsAfterShowUi,
+                prioritizedIds: prioritizedIds, fullRes: true)
+        } else {
+            WindowCaptureScreenshots.oneTimeScreenshots(windowsToFetch, .refreshOnlyThumbnailsAfterShowUi,
+                prioritizedIds: prioritizedIds, fullRes: true)
+        }
     }
 }
