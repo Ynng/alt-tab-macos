@@ -92,6 +92,22 @@ class CliServer {
         if rawValue == "--qa-state" {
             return qaState()
         }
+        if rawValue == "--capture-health" {
+            let selectedId = Windows.selectedWindow()?.cgWindowId
+            let previewAvailable = selectedId.flatMap { SwitcherSession.current?.hasPreviewFrame($0) } ?? false
+            return CaptureHealth(
+                backend: WindowCaptureBackend.usesPrivateApi ? "private" : "screencapturekit",
+                screenRecordingGranted: ScreenRecordingPermission.status == .granted,
+                backgroundCaptureEnabled: Preferences.captureWindowsInBackground,
+                previewEnabled: Preferences.previewSelectedWindow,
+                switcherVisible: SwitcherSession.isActive,
+                trackedWindows: Windows.list.count,
+                windowsWithThumbnails: Windows.list.filter { $0.thumbnail != nil }.count,
+                visibleWindowsWithThumbnails: Windows.list.filter { $0.shouldShowTheUser && $0.thumbnail != nil }.count,
+                selectedPreviewAvailable: previewAvailable,
+                previewPanelVisible: PreviewPanel.shared?.isVisible ?? false,
+                activeCaptures: ActiveWindowCaptures.value())
+        }
         if rawValue.hasPrefix("--qa-mark=") {
             let mark = String(rawValue.dropFirst("--qa-mark=".count))
             Logger.info { "QAMARK \(mark)" }
@@ -258,6 +274,20 @@ class CliServer {
         var spaceIcon: Bool
     }
 
+    private struct CaptureHealth: Codable {
+        var backend: String
+        var screenRecordingGranted: Bool
+        var backgroundCaptureEnabled: Bool
+        var previewEnabled: Bool
+        var switcherVisible: Bool
+        var trackedWindows: Int
+        var windowsWithThumbnails: Int
+        var visibleWindowsWithThumbnails: Int
+        var selectedPreviewAvailable: Bool
+        var previewPanelVisible: Bool
+        var activeCaptures: Int
+    }
+
     private struct QaSpace: Codable {
         var id: UInt64
         var index: Int
@@ -346,7 +376,10 @@ class CliClient {
     static func detectCommand() -> String? {
         let args = CommandLine.arguments
         if args.count == 2 && !args[1].starts(with: "--logs=") {
-            if args[1] == "--list" || args[1] == "--detailed-list" || args[1] == "--qa-state" || args[1] == "--hide" || args[1].hasPrefix("--qa-mark=") || args[1].hasPrefix("--focus=") || args[1].hasPrefix("--focusUsingLastFocusOrder=") || args[1].hasPrefix("--show=") {
+            if args[1] == "--list" || args[1] == "--detailed-list" || args[1] == "--qa-state"
+                || args[1] == "--capture-health" || args[1] == "--hide"
+                || args[1].hasPrefix("--qa-mark=") || args[1].hasPrefix("--focus=")
+                || args[1].hasPrefix("--focusUsingLastFocusOrder=") || args[1].hasPrefix("--show=") {
                 return args[1]
             }
         }
