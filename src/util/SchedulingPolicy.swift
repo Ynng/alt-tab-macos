@@ -20,6 +20,62 @@ enum ThrottleDecision: Equatable {
     }
 }
 
+/// Holds a screenshot slot until its asynchronous ScreenCaptureKit callback arrives.
+/// Per-window throttling alone cannot bound concurrent requests for different windows.
+struct ScreenshotCaptureSchedulingPolicy<Key: Hashable> {
+    struct Pending {
+        let key: Key
+        let priority: Int
+    }
+
+    let maximumInFlight: Int
+    private(set) var inFlight = Set<Key>()
+    private(set) var pending = [Pending]()
+    private(set) var isBlocked = false
+
+    mutating func enqueue(_ key: Key, priority: Int) -> [Key] {
+        guard !isBlocked, !inFlight.contains(key) else { return [] }
+        if let existing = pending.firstIndex(where: { $0.key == key }) {
+            guard pending[existing].priority < priority else { return [] }
+            pending.remove(at: existing)
+        }
+        let item = Pending(key: key, priority: priority)
+        if let index = pending.firstIndex(where: { $0.priority < priority }) {
+            pending.insert(item, at: index)
+        } else {
+            pending.append(item)
+        }
+        return admitAvailable()
+    }
+
+    mutating func finish(_ key: Key) -> [Key] {
+        guard inFlight.remove(key) != nil else { return [] }
+        return admitAvailable()
+    }
+
+    mutating func cancelPending() -> [Key] {
+        let keys = pending.map(\.key)
+        pending.removeAll()
+        return keys
+    }
+
+    mutating func block() -> [Key] {
+        isBlocked = true
+        return cancelPending()
+    }
+
+    private mutating func admitAvailable() -> [Key] {
+        guard !isBlocked else { return [] }
+        var admitted = [Key]()
+        while inFlight.count < maximumInFlight && !pending.isEmpty {
+            let key = pending.removeFirst().key
+            inFlight.insert(key)
+            admitted.append(key)
+        }
+        return admitted
+    }
+}
+
 /// Backoff + give-up policy for retrying an AX call against an unresponsive app.
 enum RetryPolicy {
     static let backoffStepsNs: [UInt64] = [200_000_000, 1_000_000_000, 2_000_000_000, 5_000_000_000] // 200ms, 1s, 2s, 5s…

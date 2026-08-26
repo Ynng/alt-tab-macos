@@ -1,6 +1,81 @@
 import Cocoa
 import ScreenCaptureKit
 
+enum WindowCaptureBackend {
+    static let preferenceKey = "windowCaptureBackend"
+
+    static var usesPrivateApi: Bool {
+        UserDefaults.standard.string(forKey: preferenceKey) == "private"
+            || WindowCaptureRequestCoordinator.shared.isBlocked
+    }
+}
+
+/// ScreenCaptureKit requests remain in flight after their OperationQueue operation returns.
+/// Keep the admission slot until the callback and switch permanently to SkyLight if one stalls.
+final class WindowCaptureRequestCoordinator {
+    static let shared = WindowCaptureRequestCoordinator()
+    private static let timeout: TimeInterval = 2.5
+    private let queue = DispatchQueue(label: "screenshots.requestCoordinator", qos: .userInteractive)
+    private var policy = ScreenshotCaptureSchedulingPolicy<String>(maximumInFlight: 2)
+    private var captures = [String: Capture]()
+
+    private struct Capture {
+        let token = UUID()
+        let start: (@escaping () -> Bool) -> Void
+        let fallback: () -> Void
+    }
+
+    var isBlocked: Bool {
+        queue.sync { policy.isBlocked }
+    }
+
+    func enqueue(_ key: String, priority: Int, start: @escaping (@escaping () -> Bool) -> Void,
+                 fallback: @escaping () -> Void) {
+        queue.async {
+            guard !self.policy.isBlocked else { fallback(); return }
+            guard !self.policy.inFlight.contains(key) else { return }
+            self.captures[key] = Capture(start: start, fallback: fallback)
+            self.policy.enqueue(key, priority: priority).forEach(self.start)
+        }
+    }
+
+    func cancelPending() {
+        queue.async {
+            self.policy.cancelPending().forEach { self.captures.removeValue(forKey: $0) }
+        }
+    }
+
+    private func start(_ key: String) {
+        guard let capture = captures[key] else { return }
+        let token = capture.token
+        queue.asyncAfter(deadline: .now() + Self.timeout) { [weak self] in
+            self?.captureTimedOut(key, token)
+        }
+        BackgroundWork.screenshotsQueue.addOperation { [weak self] in
+            capture.start { self?.finish(key, token) ?? false }
+        }
+    }
+
+    private func finish(_ key: String, _ token: UUID) -> Bool {
+        queue.sync {
+            guard captures[key]?.token == token else { return false }
+            captures.removeValue(forKey: key)
+            policy.finish(key).forEach(start)
+            return !policy.isBlocked
+        }
+    }
+
+    private func captureTimedOut(_ key: String, _ token: UUID) {
+        guard captures[key]?.token == token, policy.inFlight.contains(key) else { return }
+        Logger.warning { "ScreenCaptureKit screenshot timed out; switching to the existing SkyLight capture backend" }
+        _ = policy.block()
+        UserDefaults.standard.set("private", forKey: WindowCaptureBackend.preferenceKey)
+        let fallbacks = captures.values.map(\.fallback)
+        captures.removeAll()
+        fallbacks.forEach { $0() }
+    }
+}
+
 @available(macOS 14.0, *)
 class WindowCaptureScreenshots {
     // SCShareableContent.getExcludingDesktopWindows is expensive for the OS; we cache as much as possible.
@@ -93,31 +168,40 @@ class WindowCaptureScreenshots {
     private static func oneTimeCapture(_ scWindow: SCWindow, _ request: CaptureRequest, _ source: RefreshCausedBy, _ isPrioritized: Bool = false) {
         let size = request.size
         let scaleFactor = request.scaleFactor
-        // distinct key per resolution: a preview fetch must not be coalesced away by the thumbnail
-        // capture of the same window submitted milliseconds earlier at show time
         let keyPrefix = request.fullRes ? "preview" : "capture"
-        // [weak window] avoids keeping a closed Window alive while the capture is queued or in-flight with the OS
-        Applications.screenshotThrottler.throttleOrProceed(key: "\(keyPrefix)-wid-\(scWindow.windowID)", queue: BackgroundWork.screenshotsQueue, priority: isPrioritized ? .high : .normal) { [weak window = request.window] in
-            guard !App.isTerminating, !ScreenLockEvents.isScreenLocked, let window else { return }
-            let config = SCStreamConfiguration.forWindow(scWindow, size, scaleFactor, request.fullRes, false)
-            let filter = SCContentFilter(desktopIndependentWindow: scWindow)
-            ActiveWindowCaptures.increment()
-            // captureSampleBuffer spins up a short-lived capture stream per call; on some macOS 26 machines that
-            // churn leaks WindowServer memory until the session is force-logged-out (#5786), and the per-call
-            // replayd attribution work can wedge screenshots machine-wide under bursts (#5861). captureScreenshot
-            // avoids the churn but fails (SCStreamError -3811) on fullscreen windows whose Space is inactive, so
-            // that one case stays on captureSampleBuffer. Its CGImage copy (vs a shared IOSurface) is acceptable
-            // even at full resolution now that Preview frames are fetched lazily, a few per session (#5861).
-            if #available(macOS 26.0, *), !request.isFullscreen {
-                captureScreenshot(filter, config, window, source, request.fullRes)
-            } else {
-                captureSampleBuffer(filter, config, window, source, request.fullRes)
-            }
+        let key = "\(keyPrefix)-wid-\(scWindow.windowID)"
+        let priority = isPrioritized ? (request.fullRes ? 2 : 1) : 0
+        Applications.screenshotThrottler.throttleOrProceed(key: key, queue: BackgroundWork.screenshotsQueue,
+            priority: isPrioritized ? .high : .normal) { [weak window = request.window] in
+            guard let window else { return }
+            WindowCaptureRequestCoordinator.shared.enqueue(key, priority: priority, start: { [weak window] completion in
+                guard !App.isTerminating, !ScreenLockEvents.isScreenLocked, let window else {
+                    _ = completion()
+                    return
+                }
+                let config = SCStreamConfiguration.forWindow(scWindow, size, scaleFactor, request.fullRes, false)
+                let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+                ActiveWindowCaptures.increment()
+                if #available(macOS 26.0, *), !request.isFullscreen {
+                    captureScreenshot(filter, config, window, source, request.fullRes, completion)
+                } else {
+                    captureSampleBuffer(filter, config, window, source, request.fullRes, completion)
+                }
+            }, fallback: { [weak window] in
+                DispatchQueue.main.async {
+                    guard let window else { return }
+                    let prioritized = isPrioritized ? Set([scWindow.windowID]) : []
+                    WindowCaptureScreenshotsPrivateApi.oneTimeScreenshots([window], source,
+                        prioritizedIds: prioritized, fullRes: request.fullRes)
+                }
+            })
         }
     }
 
     @available(macOS 26.0, *)
-    private static func captureScreenshot(_ filter: SCContentFilter, _ streamConfig: SCStreamConfiguration, _ window: Window, _ source: RefreshCausedBy, _ fullRes: Bool) {
+    private static func captureScreenshot(_ filter: SCContentFilter, _ streamConfig: SCStreamConfiguration,
+                                         _ window: Window, _ source: RefreshCausedBy, _ fullRes: Bool,
+                                         _ completion: @escaping () -> Bool) {
         let config = SCScreenshotConfiguration()
         config.width = streamConfig.width
         config.height = streamConfig.height
@@ -125,51 +209,62 @@ class WindowCaptureScreenshots {
         config.dynamicRange = .sdr
         SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config) { [weak window] output, error in
             ActiveWindowCaptures.decrement()
+            guard completion() else { return }
             guard let window else { return }
             // no captureSampleBuffer fallback: the only known failure is a stale isFullscreen snapshot during a
             // fullscreen transition, and the next refresh re-routes it. Retrying here would silently reintroduce
             // the stream churn this path exists to avoid, and would hide new failure modes from the logs.
             guard let cgImage = output?.sdrImage, error == nil else { Logger.error { "\(window.debugId) \(output == nil) \(error)" }; return }
-            deliver(window, source, .cgImage(cgImage), fullRes)
+            WindowCaptureDelivery.deliver(window, source, .cgImage(cgImage), fullRes)
         }
     }
 
-    private static func captureSampleBuffer(_ filter: SCContentFilter, _ config: SCStreamConfiguration, _ window: Window, _ source: RefreshCausedBy, _ fullRes: Bool) {
+    private static func captureSampleBuffer(_ filter: SCContentFilter, _ config: SCStreamConfiguration,
+                                            _ window: Window, _ source: RefreshCausedBy, _ fullRes: Bool,
+                                            _ completion: @escaping () -> Bool) {
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { [weak window] sampleBuffer, error in
             ActiveWindowCaptures.decrement()
+            guard completion() else { return }
             guard let window else { return }
             guard let sampleBuffer, error == nil else { Logger.error { "\(window.debugId) \(sampleBuffer == nil) \(error)" }; return }
             guard let pixelBuffer = sampleBuffer.pixelBuffer() ?? sampleBuffer.imageBuffer else { Logger.error { "\(window.debugId) no pixelBuffer" }; return }
-            deliver(window, source, .pixelBuffer(pixelBuffer), fullRes)
+            WindowCaptureDelivery.deliver(window, source, .pixelBuffer(pixelBuffer), fullRes)
         }
     }
+}
 
-    private static func deliver(_ window: Window, _ source: RefreshCausedBy, _ contents: CALayerContents, _ fullRes: Bool) {
+enum WindowCaptureDelivery {
+    static func deliver(_ window: Window, _ source: RefreshCausedBy, _ contents: CALayerContents,
+                        _ fullRes: Bool, validatePartialFrame: Bool = true) {
         guard source != .refreshOnlyThumbnailsAfterShowUi || SwitcherSession.isActive else { return }
         DispatchQueue.main.async { [weak window] in
             guard let window, source != .refreshOnlyThumbnailsAfterShowUi || SwitcherSession.isActive else { return }
             if fullRes {
-                // full-res Preview frames go to the session's capped cache, not Window.thumbnail, so they
-                // are released when the session ends; swap the sharp frame in if it's the one being previewed
                 guard let session = SwitcherSession.current, let wid = window.cgWindowId else { return }
-                // a mid-animation frame is refused here too; leaving the cache empty makes the next selection
-                // move re-fetch it, and the thumbnail stands in as the Preview's placeholder meanwhile
-                guard !WindowThumbnails.isPartialFrame(window, contents, fullRes: true) else { return }
+                guard !validatePartialFrame || !WindowThumbnails.isPartialFrame(window, contents, fullRes: true) else { return }
                 session.storePreviewFrame(wid, contents)
+                if Windows.selectedWindow()?.cgWindowId == wid {
+                    WindowThumbnails.previewSelectedIfNeeded()
+                }
                 if let position = window.position, let size = window.size {
                     PreviewPanel.updateIfShowing(wid, contents, position, size)
                 }
             } else {
                 window.refreshThumbnail(contents)
+                if Windows.selectedWindow()?.cgWindowId == window.cgWindowId {
+                    WindowThumbnails.previewSelectedIfNeeded()
+                }
             }
         }
     }
 }
 
 class WindowCaptureScreenshotsPrivateApi {
-    static func oneTimeScreenshots(_ eligibleWindows: [Window], _ source: RefreshCausedBy, prioritizedIds: Set<CGWindowID>? = nil) {
+    private static let screenshotsQueue = LabeledOperationQueue("screenshots.private", .userInteractive, 1)
+
+    static func oneTimeScreenshots(_ eligibleWindows: [Window], _ source: RefreshCausedBy,
+                                   prioritizedIds: Set<CGWindowID>? = nil, fullRes: Bool = false) {
         let prioritized = prioritizedIds ?? []
-        // iterate prioritized windows first so they enqueue (and grab queue slots) ahead of the rest
         let sorted = eligibleWindows.sorted { a, b in
             let aPri = a.cgWindowId.map { prioritized.contains($0) } ?? false
             let bPri = b.cgWindowId.map { prioritized.contains($0) } ?? false
@@ -178,14 +273,25 @@ class WindowCaptureScreenshotsPrivateApi {
         for window in sorted {
             guard let wid = window.cgWindowId else { continue }
             let isPrioritized = prioritized.contains(wid)
-            Applications.screenshotThrottler.throttleOrProceed(key: "capture-wid-\(wid)", queue: BackgroundWork.screenshotsQueue, priority: isPrioritized ? .high : .normal) { [weak window] in
+            let targetSize = window.size.flatMap {
+                WindowThumbnails.capturePixelSize($0, WindowThumbnails.captureScaleFactor(window), fullRes)
+            }
+            let prefix = fullRes ? "private-preview" : "private-capture"
+            Applications.screenshotThrottler.throttleOrProceed(key: "\(prefix)-wid-\(wid)", queue: screenshotsQueue,
+                priority: isPrioritized ? .high : .normal) { [weak window] in
                 guard source != .refreshOnlyThumbnailsAfterShowUi || SwitcherSession.isActive else { return }
                 guard let wid = window?.cgWindowId, let cgImage = oneTimeCapture(wid) else { return }
                 guard source != .refreshOnlyThumbnailsAfterShowUi || SwitcherSession.isActive else { return }
-                DispatchQueue.main.async { [weak window] in
-                    guard source != .refreshOnlyThumbnailsAfterShowUi || SwitcherSession.isActive else { return }
-                    window?.refreshThumbnail(.cgImage(cgImage))
+                guard let window else { return }
+                let image: CGImage
+                if !fullRes, let targetSize, targetSize.width > 0, targetSize.height > 0,
+                   CGFloat(cgImage.width) > targetSize.width || CGFloat(cgImage.height) > targetSize.height {
+                    image = cgImage.resizedCopyWithCoreGraphics(targetSize, true)
+                } else {
+                    image = cgImage
                 }
+                WindowCaptureDelivery.deliver(window, source, .cgImage(image), fullRes,
+                    validatePartialFrame: false)
             }
         }
     }
